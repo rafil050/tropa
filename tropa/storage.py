@@ -125,6 +125,7 @@ class Store:
         for index, prev in matched.items():
             merged[index].id = prev.id
             merged[index].ping = prev.ping
+            merged[index].failover_rank = prev.failover_rank
         # сохраняем порядок: подписка встаёт на место своих старых серверов
         result: list[Profile] = []
         inserted = False

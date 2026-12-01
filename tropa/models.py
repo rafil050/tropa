@@ -23,7 +23,7 @@ PING_FAILED = -1
 
 
 # поля, которые не влияют на подключение: название, служебные id, задержка и исходный текст ссылки
-_NOT_IDENTITY = {"id", "sub_id", "name", "ping", "raw_link", "raw_config"}
+_NOT_IDENTITY = {"id", "sub_id", "name", "ping", "raw_link", "raw_config", "failover_rank"}
 
 
 def new_id() -> str:
@@ -92,6 +92,7 @@ class Profile:
 
     raw_link: str = ""
     ping: int | None = None
+    failover_rank: int = 0
 
     def title(self) -> str:
         return self.name or f"{self.address}:{self.port}"
@@ -172,7 +173,8 @@ class Subscription:
 
 ROUTING_MODES = {
     "global": "Всё через прокси",
-    "bypass_ru": "Кроме российских сайтов",
+    "bypass_ru": "Россия напрямую / остальное через прокси",
+    "selected": "Только выбранные сайты / приложения",
     "whitelist": "Только мой список",
 }
 
@@ -202,6 +204,9 @@ class Settings:
     check_updates: bool = True
     last_update_check: float = 0.0
     skipped_version: str = ""
+    failover_enabled: bool = False
+    failover_check_s: int = 30
+    failover_failures: int = 3
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -212,6 +217,8 @@ class Settings:
         if "sub_auto_update" not in data and "sub_update_on_start" in data:
             # настройки от 1.1.x: кто выключил обновление подписок, не получит его и в фоне
             settings.sub_auto_update = bool(data["sub_update_on_start"])
+        if settings.routing_mode not in ROUTING_MODES:
+            settings.routing_mode = "bypass_ru"
         return settings
 
 

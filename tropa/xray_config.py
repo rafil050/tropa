@@ -408,12 +408,15 @@ def build_routing(settings: Settings, bypass_private: bool = True) -> dict[str, 
     proxy_domains, proxy_ips = parse_rule_list(settings.proxy_list)
     direct_domains, direct_ips = parse_rule_list(settings.direct_list)
     rules += _rules_for(proxy_domains, proxy_ips, "proxy")
-    if settings.routing_mode != "whitelist":
+    if settings.routing_mode not in ("selected", "whitelist"):
         rules += _rules_for(direct_domains, direct_ips, "direct")
 
     if settings.routing_mode == "bypass_ru":
         rules.append({"type": "field", "domain": list(RU_DOMAINS), "outboundTag": "direct"})
         rules.append({"type": "field", "ip": ["geoip:ru"], "outboundTag": "direct"})
+    elif settings.routing_mode == "selected":
+        rules += _rules_for(direct_domains, direct_ips, "direct")
+        rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
     elif settings.routing_mode == "whitelist":
         rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
 

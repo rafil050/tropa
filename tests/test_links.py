@@ -22,7 +22,7 @@ from tropa.core import _accepted, real_delays  # noqa: E402
 from tropa.links import LinkError, parse_link, parse_many, share_link, share_links  # noqa: E402
 from tropa.models import PING_FAILED, Profile  # noqa: E402
 from tropa.models import Settings  # noqa: E402
-from tropa.xray_config import ConfigError, build_config, build_test_config, parse_rule_list  # noqa: E402
+from tropa.xray_config import ConfigError, build_config, build_routing, build_test_config, parse_rule_list  # noqa: E402
 
 XRAY = os.environ.get("XRAY_BIN")
 
@@ -180,11 +180,49 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(domains, ["domain:youtube.com", "domain:example.org", "domain:site.ru", "geosite:google"])
         self.assertEqual(ips, ["10.0.0.0/8", "geoip:ru"])
 
+    def test_routing_presets(self):
+        settings = Settings(
+            proxy_list="youtube.com\n10.0.0.0/8",
+            direct_list="vk.com\n192.168.0.0/16",
+        )
+
+        settings.routing_mode = "global"
+        routing = build_routing(settings, bypass_private=False)
+        tags = [rule["outboundTag"] for rule in routing["rules"]]
+        self.assertIn("proxy", tags)
+        self.assertIn("direct", tags)
+        self.assertEqual(routing["domainStrategy"], "AsIs")
+
+        settings.routing_mode = "bypass_ru"
+        routing = build_routing(settings, bypass_private=False)
+        tags = [rule["outboundTag"] for rule in routing["rules"]]
+        self.assertIn("proxy", tags)
+        self.assertIn("direct", tags)
+        ru_domains = next(rule for rule in routing["rules"] if "domain" in rule and "domain:ru" in rule["domain"])
+        self.assertIn("outboundTag", ru_domains)
+        self.assertEqual(ru_domains["outboundTag"], "direct")
+        self.assertEqual(routing["domainStrategy"], "IPIfNonMatch")
+
+        settings.routing_mode = "selected"
+        routing = build_routing(settings, bypass_private=False)
+        tags = [rule["outboundTag"] for rule in routing["rules"]]
+        self.assertIn("proxy", tags)
+        self.assertIn("direct", tags)
+        self.assertTrue(any(rule.get("network") == "tcp,udp" for rule in routing["rules"]))
+
+        settings.routing_mode = "whitelist"
+        routing = build_routing(settings, bypass_private=False)
+        proxy_rules = [rule for rule in routing["rules"] if rule["outboundTag"] == "proxy"]
+        direct_rules = [rule for rule in routing["rules"] if rule["outboundTag"] == "direct"]
+        self.assertTrue(proxy_rules)
+        self.assertTrue(any(rule.get("network") == "tcp,udp" for rule in direct_rules))
+        self.assertFalse(any(rule.get("domain") == ["domain:vk.com"] for rule in direct_rules))
+
 
 @unittest.skipUnless(XRAY, "XRAY_BIN не задан — проверка ядром пропущена")
 class XrayValidationTests(unittest.TestCase):
     def test_all_samples_valid(self):
-        for mode in ("global", "bypass_ru", "whitelist"):
+        for mode in ("global", "bypass_ru", "selected", "whitelist"):
             settings = Settings(routing_mode=mode, block_ads=True, direct_list="vk.com\n192.168.0.0/16")
             for name, link in SAMPLES.items():
                 with self.subTest(name=name, mode=mode):

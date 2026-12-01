@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from samples import JSON_SUB, SAMPLES  # noqa: E402
 
 from tropa.links import parse_link, parse_many  # noqa: E402
-from tropa.models import Profile, Subscription  # noqa: E402
+from tropa.models import Profile, Settings, Subscription  # noqa: E402
 from tropa.storage import Store  # noqa: E402
 from tropa.subscriptions import SubscriptionError, apply_result, fetch, human_bytes, update_due  # noqa: E402
 
@@ -183,6 +183,33 @@ class AutoUpdateTests(unittest.TestCase):
         sub = Subscription(url="http://x", updated_at=now - 48 * self.HOUR)
         self.assertFalse(update_due(sub, now, last_attempt=now - 10 * 60))
         self.assertTrue(update_due(sub, now, last_attempt=now - self.HOUR))
+
+
+class FailoverTests(unittest.TestCase):
+    def test_failover_settings_defaults_are_backward_compatible(self):
+        s = Settings.from_dict({})
+        self.assertFalse(s.failover_enabled)
+        self.assertEqual(s.failover_check_s, 30)
+        self.assertEqual(s.failover_failures, 3)
+
+    def test_routing_mode_migrates_unknown_value(self):
+        self.assertEqual(Settings.from_dict({"routing_mode": "old-mode"}).routing_mode, "bypass_ru")
+
+    def test_failover_rank_survives_subscription_refresh(self):
+        import tempfile
+        link = "trojan://pw@de.example.com:443#Main"
+        from tropa.links import parse_link
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "state.json")
+            sub = Subscription(url="http://x")
+            old = parse_link(link)
+            old.failover_rank = 2
+            store.replace_subscription_profiles(sub.id, [old])
+            old_id = store.profiles[0].id
+            fresh = parse_link("trojan://pw@de.example.com:443#Renamed")
+            store.replace_subscription_profiles(sub.id, [fresh])
+            self.assertEqual(store.profiles[0].id, old_id)
+            self.assertEqual(store.profiles[0].failover_rank, 2)
 
 
 if __name__ == "__main__":
