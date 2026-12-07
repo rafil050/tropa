@@ -17,12 +17,12 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, APP_VERSION, core, updates, winutil
-from ..links import looks_like_subscription, parse_many, share_link
+from ..links import looks_like_subscription, parse_many, share_link, share_links
 from ..models import PING_FAILED, ROUTING_MODES, Profile, Subscription
 from ..netutil import describe_error, tcp_ping, url_delay
 from ..paths import IS_WINDOWS, data_dir, resource_path
 from ..storage import Store
-from ..subscriptions import SubscriptionError, apply_result, fetch, human_bytes
+from ..subscriptions import SubscriptionError, apply_result, fetch, human_bytes, update_due
 from ..xray_config import ConfigError, build_config
 from . import theme as t
 from .controller import ConnectionController
@@ -91,6 +91,10 @@ def _ago(timestamp: float) -> str:
     return f"обновлена {time.strftime('%d.%m.%Y', time.localtime(timestamp))}"
 
 
+HOUSEKEEPING_INTERVAL_MS = 15 * 60 * 1000
+UPDATE_CHECK_EVERY = 20 * 3600
+
+
 class MainWindow(QMainWindow):
     def __init__(self, store: Store):
         super().__init__()
@@ -103,6 +107,9 @@ class MainWindow(QMainWindow):
         self._quitting = False
         self._core_version: str | None = None
         self._new_version: str | None = None
+        self._latest_asset_url: str = updates.release_page()
+        self._sub_attempts: dict[str, float] = {}  # id подписки → время последней попытки обновления
+        self._update_check_attempt = 0.0
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(resource_path("icon.svg"))))
@@ -115,6 +122,9 @@ class MainWindow(QMainWindow):
         self.uptime_timer.timeout.connect(self._update_uptime)
         self.save_timer = QTimer(self, singleShot=True, interval=400)
         self.save_timer.timeout.connect(self._save)
+        # фоновые дела, пока Tropa работает в трее: обновление подписок и проверка новых версий
+        self.housekeeping_timer = QTimer(self, interval=HOUSEKEEPING_INTERVAL_MS)
+        self.housekeeping_timer.timeout.connect(self._housekeeping)
 
         self._build_ui()
         self._build_tray()
@@ -123,10 +133,12 @@ class MainWindow(QMainWindow):
         self.ctrl.stateChanged.connect(self._on_state)
         self.ctrl.logLine.connect(self._append_log)
         self.ctrl.failed.connect(self._on_failed)
+        self.ctrl.failoverRequested.connect(self._on_failover_requested)
 
         self.refresh_all()
         self._refresh_core_status()
         QTimer.singleShot(0, self._startup)
+        self.housekeeping_timer.start()
 
     # ================================================================ построение интерфейса
 
@@ -239,7 +251,8 @@ class MainWindow(QMainWindow):
             self.mode_combo.addItem(title, key)
         self.mode_combo.setItemData(0, "Весь трафик идёт через сервер", Qt.ToolTipRole)
         self.mode_combo.setItemData(1, "Сайты в зоне .ru/.рф и российские IP открываются напрямую", Qt.ToolTipRole)
-        self.mode_combo.setItemData(2, "Через сервер идут только сайты из списка в настройках", Qt.ToolTipRole)
+        self.mode_combo.setItemData(2, "Через сервер идут выбранные домены/подсети и приложения, использующие локальные порты Tropa", Qt.ToolTipRole)
+        self.mode_combo.setItemData(3, "Строгий пользовательский список: всё, кроме списка, открывается напрямую", Qt.ToolTipRole)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         layout.addWidget(self.mode_combo)
         layout.addSpacing(14)
@@ -308,7 +321,9 @@ class MainWindow(QMainWindow):
         update_later.clicked.connect(self._skip_update)
         update_layout.addWidget(update_later)
         update_get = _button("Скачать", "download", "primary")
-        update_get.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(updates.release_page(self._new_version))))
+        update_get.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(self._latest_asset_url or updates.release_page()))
+        )
         update_layout.addWidget(update_get)
         self.update_banner.hide()
         layout.addWidget(self.update_banner)
@@ -607,6 +622,29 @@ class MainWindow(QMainWindow):
                    "Телефон или ТВ в той же сети смогут использовать прокси этого компьютера",
                    s.allow_lan, lambda v: self._set_setting("allow_lan", v, True))
 
+        # резервные серверы
+        form = section("Резервные серверы")
+        toggle_row(form, "Автопереключение",
+                   "После серии неудачных проверок Tropa подключится к следующему отмеченному резерву",
+                   s.failover_enabled, lambda v: self._set_setting("failover_enabled", v, True))
+        self.failover_interval = QSpinBox()
+        self.failover_interval.setButtonSymbols(QSpinBox.NoButtons)
+        self.failover_interval.setRange(10, 300)
+        self.failover_interval.setSuffix(" с")
+        self.failover_interval.setValue(s.failover_check_s)
+        self.failover_interval.setMaximumWidth(120)
+        self.failover_interval.editingFinished.connect(
+            lambda: self._set_setting("failover_check_s", self.failover_interval.value(), True))
+        form.addRow("Интервал проверки", self.failover_interval)
+        self.failover_failures = QSpinBox()
+        self.failover_failures.setButtonSymbols(QSpinBox.NoButtons)
+        self.failover_failures.setRange(2, 10)
+        self.failover_failures.setValue(s.failover_failures)
+        self.failover_failures.setMaximumWidth(120)
+        self.failover_failures.editingFinished.connect(
+            lambda: self._set_setting("failover_failures", self.failover_failures.value(), True))
+        form.addRow("Сбоев до переключения", self.failover_failures)
+
         # маршрутизация
         form = section("Маршрутизация")
         toggle_row(form, "Блокировать рекламу", "Список доменов рекламы и трекеров из базы geosite",
@@ -620,9 +658,12 @@ class MainWindow(QMainWindow):
         form.addRow(self._field_label(
             "Всегда через прокси",
             "По одному на строку: домен, IP или подсеть, geosite:… или geoip:…. "
-            "В режиме «Только мой список» через прокси идёт только это."))
+            "В режимах «Только выбранные сайты / приложения» и «Только мой список» через прокси идёт только это."))
         form.addRow(self.proxy_list_edit)
-        form.addRow(self._field_label("Всегда напрямую", "Сайты и адреса, которые должны открываться без прокси."))
+        form.addRow(self._field_label(
+            "Всегда напрямую",
+            "Исключения для «Только выбранные сайты / приложения» и общих режимов. В «Только мой список» они игнорируются.",
+        ))
         form.addRow(self.direct_list_edit)
         apply_row = QHBoxLayout()
         apply_lists = _button("Применить списки", "check")
@@ -635,6 +676,9 @@ class MainWindow(QMainWindow):
         form = section("Подписки")
         toggle_row(form, "Обновлять при запуске", "", s.sub_update_on_start,
                    lambda v: self._set_setting("sub_update_on_start", v))
+        toggle_row(form, "Обновлять автоматически",
+                   "Пока Tropa работает: как часто просит провайдер, а если он не указал — раз в сутки",
+                   s.sub_auto_update, lambda v: self._set_setting("sub_auto_update", v))
         toggle_row(form, "Загружать через прокси", "Если подписка не открывается напрямую (только при подключении)",
                    s.sub_via_proxy, lambda v: self._set_setting("sub_via_proxy", v))
         self.ua_edit = QLineEdit(s.sub_user_agent)
@@ -829,13 +873,16 @@ class MainWindow(QMainWindow):
         self.group_combo.setCurrentIndex(index if index >= 0 else 0)
         self.group_combo.blockSignals(False)
 
-    def refresh_servers(self, keep_groups: bool = False) -> None:
+    def refresh_servers(self, keep_groups: bool = False, keep_scroll: bool = False) -> None:
         if not keep_groups:
             self._refresh_groups()
         selected_ids = {i.data(ProfileRole).id for i in self.server_list.selectionModel().selectedIndexes()} \
             if self.server_list.selectionModel() else set()
         profiles = self._visible_profiles()
+        scroll = self.server_list.verticalScrollBar().value()
         self.model.set_profiles(profiles)
+        if keep_scroll:  # фоновое обновление подписки не должно сбрасывать прокрутку списка
+            QTimer.singleShot(0, lambda: self.server_list.verticalScrollBar().setValue(scroll))
         for profile_id in selected_ids:
             row = self.model.row_of(profile_id)
             if row >= 0:
@@ -879,6 +926,15 @@ class MainWindow(QMainWindow):
         else:
             self.side_name.setText(profile.title())
             self.side_details.setText(f"{profile.protocol_title()} · {profile.summary()}")
+            if self.store.settings.failover_enabled:
+                reserve_count = sum(
+                    1 for p in self.store.profiles
+                    if p.failover_rank > 0 and p.id != profile.id
+                )
+                if reserve_count:
+                    self.side_details.setText(
+                        f"{profile.protocol_title()} · резервов: {reserve_count}"
+                    )
         if self.ctrl.state == "on":
             if self.current_delay is None:
                 self.side_delay.setText("Проверяю соединение…")
@@ -914,12 +970,37 @@ class MainWindow(QMainWindow):
                 self._log("Выключен системный прокси, оставшийся от прошлого запуска")
         except OSError:
             pass
-        if s.check_updates and time.time() - s.last_update_check > 20 * 3600:
+        if self._update_check_due():
             QTimer.singleShot(4000, self.check_app_update)
         if s.sub_update_on_start and self.store.subscriptions:
             self.update_all_subscriptions(silent=True, then_connect=s.connect_on_start)
         elif s.connect_on_start and self.store.selected() and core.find_binary():
             self.connect_selected()
+
+    def _update_check_due(self) -> bool:
+        s = self.store.settings
+        now = time.time()
+        # после неудачной проверки (нет сети) повторяем не чаще раза в час
+        return s.check_updates and now - s.last_update_check > UPDATE_CHECK_EVERY \
+            and now - self._update_check_attempt >= 3600
+
+    def _user_busy(self) -> bool:
+        """Обновление подписки подменяет серверы в списке. Пока открыто меню или диалог (они держат
+        строку списка или сервер) или идёт проверка задержки, откладываем его до следующего тика."""
+        return (self.ping_cancel is not None or QApplication.activePopupWidget() is not None
+                or QApplication.activeModalWidget() is not None)
+
+    def _housekeeping(self) -> None:
+        """Раз в 15 минут: Tropa часто неделями работает в трее, а подписки и проверка версий
+        раньше обновлялись только при запуске."""
+        if self._update_check_due():
+            self.check_app_update()
+        if self.store.settings.sub_auto_update and not self._user_busy():
+            now = time.time()
+            for sub in list(self.store.subscriptions):
+                if update_due(sub, now, self._sub_attempts.get(sub.id, 0.0)):
+                    self._log(f"Подписка «{sub.title()}»: обновляю по расписанию")
+                    self.update_subscription(sub.id, silent=True)
 
     def toggle_connection(self) -> None:
         if self.ctrl.is_running():
@@ -946,7 +1027,34 @@ class MainWindow(QMainWindow):
                 self.download_core(then_connect=True)
             return
         self.current_delay = None
-        self.ctrl.start(profile, self.store.settings)
+        backups = self._failover_backups(profile)
+        self.ctrl.start(profile, self.store.settings, backups)
+        self.refresh_sidebar()
+
+    def _failover_backups(self, primary: Profile) -> list[Profile]:
+        if not self.store.settings.failover_enabled:
+            return []
+        backups = [
+            p for p in self.store.profiles
+            if p.id != primary.id and p.failover_rank > 0
+        ]
+        return sorted(backups, key=lambda p: (
+            p.failover_rank,
+            p.ping if p.ping is not None and p.ping > 0 else 10 ** 9,
+            p.title().lower(),
+        ))
+
+    def _on_failover_requested(self, backup_id: str, reason: str) -> None:
+        backup = self.store.profile(backup_id)
+        if backup is None:
+            return
+        self.ctrl.stop(quiet=True)
+        self.store.selected_id = backup.id
+        self._schedule_save()
+        self._log(f"Автопереключение: «{backup.title()}» ({reason})")
+        backups = self._failover_backups(backup)
+        self.ctrl.start(backup, self.store.settings, backups)
+        self.model.refresh_all()
         self.refresh_sidebar()
 
     def _reconnect_now(self) -> None:
@@ -1050,12 +1158,22 @@ class MainWindow(QMainWindow):
         if len(selected) == 1:
             p = selected[0]
             menu.addAction(t.icon("power", t.ACCENT), "Подключиться", lambda: self._on_server_double_clicked(index))
+            if p.failover_rank:
+                menu.addAction(t.icon("shield"), f"Резерв №{p.failover_rank}: убрать",
+                               lambda: self.toggle_failover_profile(p, False))
+                menu.addAction(t.icon("sort"), "Повысить приоритет резерва",
+                               lambda: self.move_failover_profile(p, -1))
+                menu.addAction(t.icon("sort"), "Понизить приоритет резерва",
+                               lambda: self.move_failover_profile(p, 1))
+            else:
+                menu.addAction(t.icon("shield"), "Назначить резервным",
+                               lambda: self.toggle_failover_profile(p, True))
             menu.addAction(t.icon("edit"), "Переименовать", lambda: self.rename_profile(p))
             menu.addAction(t.icon("copy"), "Скопировать ссылку", lambda: self._copy(share_link(p), "Ссылка скопирована"))
             menu.addAction(t.icon("code"), "Показать конфиг Xray", lambda: self.show_config(p))
         else:
             menu.addAction(t.icon("copy"), f"Скопировать ссылки ({len(selected)})",
-                           lambda: self._copy("\n".join(share_link(x) for x in selected), "Ссылки скопированы"))
+                           lambda: self._copy(share_links(selected), "Ссылки скопированы"))
         menu.addAction(t.icon("bolt"), "Проверить задержку", lambda: self.run_ping("real", selected))
         menu.addSeparator()
         label = "Удалить" if len(selected) == 1 else f"Удалить ({len(selected)})"
@@ -1069,6 +1187,41 @@ class MainWindow(QMainWindow):
             self._schedule_save()
             self.model.refresh_row(profile.id)
             self.refresh_sidebar()
+
+    def toggle_failover_profile(self, profile: Profile, enabled: bool) -> None:
+        ranked = sorted(
+            (p for p in self.store.profiles if p.failover_rank > 0 and p.id != profile.id),
+            key=lambda p: p.failover_rank,
+        )
+        if enabled:
+            profile.failover_rank = len(ranked) + 1
+        else:
+            profile.failover_rank = 0
+        for rank, p in enumerate(ranked, 1):
+            p.failover_rank = rank
+        if enabled:
+            profile.failover_rank = len(ranked) + 1
+        self._schedule_save()
+        self.model.refresh_all()
+        self.refresh_sidebar()
+        if self.ctrl.is_running():
+            self.schedule_reconnect()
+
+    def move_failover_profile(self, profile: Profile, offset: int) -> None:
+        ranked = sorted(
+            (p for p in self.store.profiles if p.failover_rank > 0),
+            key=lambda p: p.failover_rank,
+        )
+        index = next((i for i, p in enumerate(ranked) if p.id == profile.id), -1)
+        target = max(0, min(len(ranked) - 1, index + offset))
+        if index >= 0 and target != index:
+            ranked[index], ranked[target] = ranked[target], ranked[index]
+            for rank, p in enumerate(ranked, 1):
+                p.failover_rank = rank
+            self._schedule_save()
+            self.model.refresh_all()
+            if self.ctrl.is_running():
+                self.schedule_reconnect()
 
     def show_config(self, profile: Profile) -> None:
         try:
@@ -1289,6 +1442,7 @@ class MainWindow(QMainWindow):
         if sub is None:
             return
         s = self.store.settings
+        self._sub_attempts[sub_id] = time.time()
         if not silent:
             self.toast.show_message(f"Обновляю «{sub.title()}»…", "info", 2000)
 
@@ -1306,7 +1460,7 @@ class MainWindow(QMainWindow):
                 index = self.group_combo.findData(sub_id)
                 if index >= 0:
                     self.group_combo.setCurrentIndex(index)
-            self.refresh_servers()
+            self.refresh_servers(keep_scroll=not select_group)
             self.refresh_subscriptions()
             self.refresh_sidebar()
             if not silent:
@@ -1427,12 +1581,13 @@ class MainWindow(QMainWindow):
 
     def check_app_update(self, manual: bool = False) -> None:
         s = self.store.settings
+        self._update_check_attempt = time.time()
 
-        def done(latest) -> None:
+        def done(info) -> None:
             s.last_update_check = time.time()
             self._schedule_save()
-            if latest and updates.is_newer(latest) and (manual or latest != s.skipped_version):
-                self._show_update(latest)
+            if info and updates.is_newer(info.version) and (manual or info.version != s.skipped_version):
+                self._show_update(info.version, info.asset_url)
             elif manual:
                 self.toast.show_message(f"У вас последняя версия Tropa ({APP_VERSION})", "ok")
 
@@ -1440,10 +1595,11 @@ class MainWindow(QMainWindow):
             if manual:
                 self.toast.show_message(f"Не удалось проверить обновления: {message}", "error")
 
-        self.tasks.run(updates.latest_release, on_done=done, on_error=failed)
+        self.tasks.run(updates.latest_release_info, on_done=done, on_error=failed)
 
-    def _show_update(self, version: str) -> None:
+    def _show_update(self, version: str, asset_url: str | None = None) -> None:
         self._new_version = version
+        self._latest_asset_url = asset_url or updates.release_page()
         self.update_text.setText(f"Вышла Tropa {version} (у вас {APP_VERSION}). "
                                  "Скачайте установщик — настройки и серверы сохранятся.")
         self.update_banner.show()
